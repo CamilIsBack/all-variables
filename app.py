@@ -96,15 +96,34 @@ WB (indicadores anuales Banco Mundial del país). No inventes códigos ni presen
 EE.UU. como datos locales. Tasas/desempleo/confianza: mean; precios/índices: last.
 Sugiere clima, feriados oficiales, eventos comerciales y hasta 5 términos Trends.
 Advierte que códigos y fechas comerciales necesitan validación y los regresores no prueban causalidad.'''
+    model = 'gemini-2.5-flash'
+    config = types.GenerateContentConfig(response_mime_type='application/json', response_schema=schema)
     with genai.Client(api_key=key.strip(), http_options=types.HttpOptions(timeout=90000)) as client:
-        result = client.models.generate_content(model='gemini-2.5-flash', contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type='application/json',
-                                               response_schema=schema, temperature=0.2))
+        try:
+            result = client.models.generate_content(model=model, contents=prompt, config=config)
+        except genai.errors.APIError as exc:
+            if exc.code != 404:
+                raise
+            # Model catalogs vary by project and models can be retired. Discover, never guess IDs.
+            candidates = [m.name for m in client.models.list()
+                if 'generateContent' in (m.supported_actions or []) and m.name
+                and 'gemini' in m.name and 'flash' in m.name
+                and not any(tag in m.name for tag in ['image', 'tts', 'live', 'audio', 'native', 'exp'])
+                and m.name.removeprefix('models/') != model]
+            if not candidates:
+                raise
+            def model_rank(name):
+                version = re.search(r'gemini-(\d+)(?:\.(\d+))?', name)
+                number = tuple(int(v or 0) for v in version.groups()) if version else (0, 0)
+                return ('preview' not in name, 'lite' not in name, number, name)
+            model = max(candidates, key=model_rank).removeprefix('models/')
+            result = client.models.generate_content(model=model, contents=prompt, config=config)
     if not result.text:
         raise ValueError('Respuesta vacía o bloqueada.')
     data = json.loads(result.text)
     if not isinstance(data.get('descripcion'), dict) or not isinstance(data.get('macroeconomia'), list):
         raise ValueError('Respuesta de IA incompleta.')
+    data['_modelo'] = model
     return data
 
 
@@ -305,6 +324,10 @@ def main():
                            'no se muestran ni se guardan en el repositorio.')
     analysis = st.session_state.get('analysis', {}) if st.session_state.get('analysis_context') == context else {}
     if analysis:
+        st.caption('Modelo utilizado: ' + analysis.get('_modelo', 'gemini-2.5-flash'))
+        if analysis.get('_modelo', 'gemini-2.5-flash') != 'gemini-2.5-flash':
+            st.info('gemini-2.5-flash devolvió 404. Se utilizó un modelo Flash de texto '
+                    'descubierto en el catálogo disponible para este proyecto.')
         st.subheader('Descripción del Negocio')
         for label, value in analysis['descripcion'].items():
             st.markdown(f'**{label.replace("_", " ").capitalize()}:** {value}')
