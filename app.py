@@ -21,6 +21,38 @@ def slug(value):
     return re.sub(r'[^a-z0-9]+', '_', value.lower()).strip('_') or 'variable'
 
 
+def gemini_error_message(exc):
+    """Classify errors without exposing exception bodies, URLs or credentials."""
+    code = getattr(exc, 'code', None)
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = None
+    message = str(exc).lower()  # Inspect only; never render or log the raw exception.
+    if 'api_key_invalid' in message or 'api key not valid' in message or code == 401:
+        return 'Gemini: clave inválida o revocada. Actualice GEMINI_API_KEY en App settings → Secrets y guarde.'
+    if code == 429:
+        return ('Gemini HTTP 429: cuota agotada o límite de peticiones del proyecto. Revise Usage y Rate limits '
+                'en Google AI Studio; si el límite es 0, esperar no lo resolverá. Verifique la disponibilidad '
+                'del nivel gratuito o la facturación antes de reintentar.')
+    if code == 403:
+        return ('Gemini HTTP 403: acceso denegado. Revise las restricciones de la clave, la API habilitada '
+                'y el acceso del proyecto. Una clave restringida a referentes web no sirve para este servidor.')
+    if code == 404:
+        return ('Gemini HTTP 404: gemini-2.5-flash no está disponible para esta clave/proyecto o endpoint. '
+                'Compruebe los modelos disponibles del proyecto en Google AI Studio.')
+    if code == 400:
+        return ('Gemini HTTP 400: petición rechazada. Puede ser una restricción regional/del proyecto '
+                'o un parámetro/esquema no admitido. Revise el estado del proyecto en Google AI Studio.')
+    if code and code >= 500:
+        return f'Gemini HTTP {code}: fallo temporal del servicio. Espere un momento y vuelva a intentar.'
+    if isinstance(exc, (json.JSONDecodeError, ValueError, TypeError)):
+        return ('Gemini no devolvió un análisis JSON completo y válido. Vuelva a intentar; '
+                'la respuesta puede estar vacía, bloqueada o incompleta.')
+    return ('No se pudo conectar o procesar la respuesta de Gemini. '
+            f'Tipo de fallo: {type(exc).__name__}. Revise la conectividad y vuelva a intentar.')
+
+
 COUNTRIES = {'Estados Unidos': 'US', 'España': 'ES', 'Ecuador': 'EC', 'México': 'MX',
              'Colombia': 'CO', 'Perú': 'PE', 'Chile': 'CL', 'Argentina': 'AR',
              'Brasil': 'BR', 'Canadá': 'CA', 'Reino Unido': 'GB', 'Francia': 'FR',
@@ -64,10 +96,12 @@ WB (indicadores anuales Banco Mundial del país). No inventes códigos ni presen
 EE.UU. como datos locales. Tasas/desempleo/confianza: mean; precios/índices: last.
 Sugiere clima, feriados oficiales, eventos comerciales y hasta 5 términos Trends.
 Advierte que códigos y fechas comerciales necesitan validación y los regresores no prueban causalidad.'''
-    with genai.Client(api_key=key) as client:
+    with genai.Client(api_key=key.strip(), http_options=types.HttpOptions(timeout=90000)) as client:
         result = client.models.generate_content(model='gemini-2.5-flash', contents=prompt,
             config=types.GenerateContentConfig(response_mime_type='application/json',
                                                response_schema=schema, temperature=0.2))
+    if not result.text:
+        raise ValueError('Respuesta vacía o bloqueada.')
     data = json.loads(result.text)
     if not isinstance(data.get('descripcion'), dict) or not isinstance(data.get('macroeconomia'), list):
         raise ValueError('Respuesta de IA incompleta.')
@@ -265,9 +299,10 @@ def main():
                 st.session_state['analysis'] = analysis
                 st.session_state['analysis_context'] = context
                 st.session_state.pop('dataset', None)
-            except Exception:
-                st.error('No se pudo analizar el negocio. Revise la clave en Secrets, la cuota y '
-                         'la disponibilidad de gemini-2.5-flash. Puede continuar con selección manual.')
+            except Exception as exc:
+                st.error(gemini_error_message(exc))
+                st.caption('Puede continuar con la selección manual. La clave y el contenido del error '
+                           'no se muestran ni se guardan en el repositorio.')
     analysis = st.session_state.get('analysis', {}) if st.session_state.get('analysis_context') == context else {}
     if analysis:
         st.subheader('Descripción del Negocio')
